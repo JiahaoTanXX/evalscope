@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from unittest.mock import patch
 
 import pytest
 
@@ -73,3 +74,38 @@ def test_no_selected_images_produces_no_recall(size: int, limit: int | None) -> 
 
     assert zeroshot_retrieval.evaluate(model, loader, device='cpu', limit=limit) == {}
     assert model.encoded_images == model.encoded_captions == []
+
+
+@pytest.mark.parametrize(
+    'k,expected',
+    [(0, [0.0, 0.0]), (2, [0.5, 1 / 3]), (8, [1.0, 1.0])],
+)
+def test_per_query_recall_without_one_hot(k: int, expected: list[float]) -> None:
+    scores = torch.tensor([[4, 3, 2, 1], [1, 2, 3, 4], [2, 4, 1, 3]])
+    positives = torch.tensor([[True, False, True, False], [True, True, False, True], [False] * 4])
+
+    with patch.object(torch.nn.functional, 'one_hot', side_effect=AssertionError('dense top-k expansion')):
+        recall = zeroshot_retrieval.recall_at_k(scores, positives, k)
+
+    torch.testing.assert_close(recall, torch.tensor([*expected, float('nan')]), rtol=0, atol=0, equal_nan=True)
+
+
+def test_bidirectional_recall_at_1_5_10() -> None:
+    # Two captions per image. Rotate image ranks per caption and break reverse-direction ties by caption ID.
+    image_ids = torch.arange(16)
+    caption_ids = torch.arange(32)[:, None]
+    captions = ((image_ids + caption_ids) % 16 * 32 + caption_ids).float()
+    model = _EmbeddingModel(torch.eye(16), captions)
+    samples = [(i, [2 * i, 2 * i + 1]) for i in range(16)]
+    loader = get_dataloader('custom', samples, batch_size=5, num_workers=0)
+
+    metrics = zeroshot_retrieval.evaluate(model, loader, device='cpu', recall_k_list=[1, 5, 10])
+
+    assert metrics == {
+        'image_retrieval_recall@1': 2 / 32,
+        'image_retrieval_recall@5': 10 / 32,
+        'image_retrieval_recall@10': 20 / 32,
+        'text_retrieval_recall@1': 1 / 16,
+        'text_retrieval_recall@5': 3 / 16,
+        'text_retrieval_recall@10': 6 / 16,
+    }
